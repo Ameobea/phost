@@ -362,6 +362,7 @@ if [ "$RUNNING" != "true" ] || [ "$RESTARTS" != "0" ]; then"#
 NAME={name}
 IMG={tag}
 PREV_IMG=$(docker inspect --format '{{{{.Config.Image}}}}' "$NAME" 2>/dev/null || true)
+PREV_ID=$(docker inspect --format '{{{{.Image}}}}' "$NAME" 2>/dev/null || true)
 docker rename "$NAME" "$NAME"-prev 2>/dev/null || true
 docker stop "$NAME"-prev >/dev/null 2>&1 || true
 docker run {run_args} >/dev/null
@@ -375,6 +376,11 @@ docker run {run_args} >/dev/null
   exit 1
 fi
 docker rm "$NAME"-prev >/dev/null 2>&1 || true
+# Redeploying under an unchanged tag (e.g. `-dirty`) leaves the old image untagged, where the
+# tag-based cleanup below can't see it.
+if [ -n "$PREV_ID" ] && [ "$(docker image inspect --format '{{{{len .RepoTags}}}}' "$PREV_ID" 2>/dev/null)" = "0" ]; then
+  docker rmi "$PREV_ID" >/dev/null 2>&1 || true
+fi
 for img in $(docker images {repo} --format '{{{{.Repository}}}}:{{{{.Tag}}}}'); do
   if [ "$img" != "$IMG" ] && [ "$img" != "$PREV_IMG" ]; then docker rmi "$img" >/dev/null 2>&1 || true; fi
 done
