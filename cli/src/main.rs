@@ -105,8 +105,9 @@ struct DeployArgs {
     /// Push the current branch to its upstream before deploying
     #[arg(long)]
     push: bool,
-    /// Allow deploying uncommitted/unpushed changes.  Only valid when the builder is "local"
-    /// since remote builders check out from git.
+    /// Deploy uncommitted/unpushed changes.  With a remote builder, a snapshot of HEAD plus
+    /// changes to tracked files is pushed straight to the builder's repo; untracked files are
+    /// left out unless staged with `git add`.
     #[arg(long, conflicts_with = "push")]
     dirty: bool,
 }

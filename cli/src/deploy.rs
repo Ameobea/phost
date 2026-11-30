@@ -97,14 +97,7 @@ impl SshHost {
     }
 
     fn ssh_args(&self, forward_agent: bool) -> Vec<String> {
-        let mut args = vec![
-            "-o".into(),
-            "ControlMaster=auto".into(),
-            "-o".into(),
-            "ControlPath=~/.ssh/phost-%C".into(),
-            "-o".into(),
-            "ControlPersist=10m".into(),
-        ];
+        let mut args: Vec<String> = SSH_MUX_OPTS.split(' ').map(Into::into).collect();
         if let Some(p) = self.port {
             args.extend(["-p".into(), p.to_string()]);
         }
@@ -225,6 +218,36 @@ fn preflight(root: &Path, push: bool, allow_dirty: bool) -> Result<GitState> {
     Ok(GitState { branch, sha, dirty })
 }
 
+const SSH_MUX_OPTS: &str = "-o ControlMaster=auto -o ControlPath=~/.ssh/phost-%C -o ControlPersist=10m";
+
+/// Pushes a snapshot commit of HEAD + all changes to tracked files (staged new files included,
+/// untracked files excluded) to the builder's repo and returns its sha.  Leaves the local index,
+/// worktree, and refs untouched.
+fn sync_dirty_tree(root: &Path, builder: &SshHost, relpath: &str, head: &str) -> Result<String> {
+    let untracked = git(root, &["ls-files", "--others", "--exclude-standard"])?;
+    if !untracked.is_empty() {
+        println!(
+            "[sync] ignoring {} untracked file(s); `git add` them to include in the build",
+            untracked.lines().count()
+        );
+    }
+
+    let stash = git(root, &["stash", "create"])?;
+    let sha = if stash.is_empty() { head.to_string() } else { stash };
+    let port = builder.port.map(|p| format!(":{p}")).unwrap_or_default();
+    let url = format!("ssh://{}{port}/~/{relpath}", builder.user_host);
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .env("GIT_SSH_COMMAND", format!("ssh {SSH_MUX_OPTS}"))
+        .args(["push", "--quiet", "--force", &url, &format!("{sha}:refs/phost/dirty")])
+        .status()?;
+    if !status.success() {
+        bail!("failed to push working tree snapshot to builder");
+    }
+    Ok(sha)
+}
+
 fn tunnel_clause(tunnels: &[String], target: &SshHost) -> String {
     if tunnels.is_empty() {
         return String::new();
@@ -267,6 +290,7 @@ fn build_script(
     relpath: &str,
     tag: &str,
     remote: bool,
+    synced_sha: Option<&str>,
     target: &SshHost,
 ) -> String {
     let mut script = String::from("set -e\n");
@@ -274,15 +298,21 @@ fn build_script(
         script.push_str(&format!(
             r#"cd "$HOME"/{relpath}
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then echo 'builder has uncommitted changes to tracked files' >&2; exit 1; fi
-git fetch --quiet
+"#,
+            relpath = shq(relpath),
+        ));
+        match synced_sha {
+            Some(sha) => script.push_str(&format!("git checkout --quiet --detach {sha}\n")),
+            None => script.push_str(&format!(
+                r#"git fetch --quiet
 git checkout --quiet {branch}
 git merge --ff-only --quiet origin/{branch}
 if [ "$(git rev-parse HEAD)" != "{sha}" ]; then echo 'builder HEAD does not match pushed sha' >&2; exit 1; fi
 "#,
-            relpath = shq(relpath),
-            branch = shq(&git_state.branch),
-            sha = git_state.sha,
-        ));
+                branch = shq(&git_state.branch),
+                sha = git_state.sha,
+            )),
+        }
     }
     script.push_str(&tunnel_clause(&pc.build.tunnels, target));
     for cmd in &pc.build.commands {
@@ -411,9 +441,6 @@ pub fn deploy(conf: &Conf, push: bool, allow_dirty: bool) -> Result<()> {
         .builder
         .as_deref()
         .context("no builder configured in [docker] section of ~/.phost/conf.toml")?;
-    if allow_dirty && builder != "local" {
-        bail!("--dirty requires builder = \"local\"; remote builders check out from git and can't see uncommitted changes");
-    }
     let target_str = pc
         .deploy
         .target
@@ -445,20 +472,29 @@ pub fn deploy(conf: &Conf, push: bool, allow_dirty: bool) -> Result<()> {
         .to_string_lossy()
         .to_string();
 
-    let (build_runner, is_remote) = if builder == "local" {
-        (Runner::Local(root.clone()), false)
+    let (build_runner, synced_sha) = if builder == "local" {
+        (Runner::Local(root.clone()), None)
     } else {
-        (
-            Runner::Remote {
-                host: SshHost::parse(builder)?,
-                forward_agent: docker_conf.forward_agent,
-            },
-            true,
-        )
+        let host = SshHost::parse(builder)?;
+        let synced_sha = if allow_dirty {
+            Some(sync_dirty_tree(&root, &host, &relpath, &git_state.sha)?)
+        } else {
+            None
+        };
+        (Runner::Remote { host, forward_agent: docker_conf.forward_agent }, synced_sha)
     };
+    let is_remote = builder != "local";
 
-    println!("[build] {name} @ {short_sha} ({})", if is_remote { builder } else { "local" });
-    build_runner.run(&build_script(&pc, &git_state, &relpath, &tag, is_remote, &target))?;
+    println!("[build] {name} @ {short_sha} ({builder})");
+    build_runner.run(&build_script(
+        &pc,
+        &git_state,
+        &relpath,
+        &tag,
+        is_remote,
+        synced_sha.as_deref(),
+        &target,
+    ))?;
 
     println!("\n[push] {tag} -> {target_str}");
     build_runner.run(&format!("docker pussh {} {}", shq(&tag), shq(&target.pussh_dest())))?;
@@ -468,7 +504,7 @@ pub fn deploy(conf: &Conf, push: bool, allow_dirty: bool) -> Result<()> {
         let local_path = root.join(env_file);
         swap_runner.run("mkdir -p \"$HOME\"/.phost/env")?;
         let mut scp = Command::new("scp");
-        scp.args(["-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/phost-%C", "-o", "ControlPersist=10m", "-q"]);
+        scp.args(SSH_MUX_OPTS.split(' ')).arg("-q");
         if let Some(p) = target.port {
             scp.args(["-P", &p.to_string()]);
         }
