@@ -108,13 +108,6 @@ impl SshHost {
         args
     }
 
-    /// [user@]host[:port] form consumed by `docker pussh`
-    fn pussh_dest(&self) -> String {
-        match self.port {
-            Some(p) => format!("{}:{}", self.user_host, p),
-            None => self.user_host.clone(),
-        }
-    }
 }
 
 enum Runner {
@@ -142,16 +135,16 @@ impl Runner {
         Ok(())
     }
 
-    /// Runs a POSIX `script` remotely and captures stdout (no tty, no login shell).
+    /// Runs a POSIX `script` and captures stdout (no tty, no login shell).
     fn output(&self, script: &str) -> Result<String> {
-        let Runner::Remote { host, .. } = self else { unreachable!() };
-        let out = Command::new("ssh")
-            .args(host.ssh_args(false))
-            .arg("--")
-            .arg(script)
-            .output()?;
+        let out = match self {
+            Runner::Local(dir) => Command::new("sh").arg("-c").arg(script).current_dir(dir).output()?,
+            Runner::Remote { host, .. } => {
+                Command::new("ssh").args(host.ssh_args(false)).arg("--").arg(script).output()?
+            }
+        };
         if !out.status.success() {
-            bail!("remote command failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+            bail!("command failed: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
@@ -315,11 +308,24 @@ if [ "$(git rev-parse HEAD)" != "{sha}" ]; then echo 'builder HEAD does not matc
         }
     }
     script.push_str(&tunnel_clause(&pc.build.tunnels, target));
+    let image = shq(&pc.build.image);
+    script.push_str(&format!(
+        "PREV_ID=$(docker image inspect --format '{{{{.Id}}}}' {image} 2>/dev/null || true)\n"
+    ));
     for cmd in &pc.build.commands {
         script.push_str(cmd);
         script.push('\n');
     }
-    script.push_str(&format!("docker tag {} {}\n", shq(&pc.build.image), shq(tag)));
+    // Rebuilding moves `build.image` off the previous build, which nothing else cleans up once
+    // it's untagged.
+    script.push_str(&format!(
+        r#"docker tag {image} {tag}
+if [ -n "$PREV_ID" ] && [ "$(docker image inspect --format '{{{{len .RepoTags}}}}' "$PREV_ID" 2>/dev/null)" = "0" ]; then
+  docker rmi "$PREV_ID" >/dev/null 2>&1 || true
+fi
+"#,
+        tag = shq(tag),
+    ));
     script
 }
 
@@ -414,21 +420,159 @@ fi
 for img in $(docker images {repo} --format '{{{{.Repository}}}}:{{{{.Tag}}}}'); do
   if [ "$img" != "$IMG" ] && [ "$img" != "$PREV_IMG" ]; then docker rmi "$img" >/dev/null 2>&1 || true; fi
 done
-PREV_TAG="${{PREV_IMG##*:}}"
-CUR_TAG="${{IMG##*:}}"
-for ref in $(sudo -n ctr -a /run/containerd/containerd.sock -n moby images ls -q 2>/dev/null | grep "/{repo_raw}:" || true); do
-  case "$ref" in
-    *:"$CUR_TAG"|*:"$PREV_TAG") ;;
-    *) sudo -n ctr -a /run/containerd/containerd.sock -n moby images rm "$ref" >/dev/null 2>&1 || true ;;
-  esac
-done
 "#,
         name = shq(name),
         tag = shq(tag),
         repo = shq(repo),
-        repo_raw = repo,
         run_args = run_args,
     )
+}
+
+/// Builder-side tag on the last image successfully deployed for a repo; its layers are the
+/// dictionary that the next push is diffed against.
+const BASE_TAG: &str = "phost-base";
+
+const BASE_GC: &str = r#"CUTOFF=$(( $(date +%s) - 180*86400 ))
+for img in $(docker images --format '{{.Repository}}:{{.Tag}}' | grep ':phost-base$'); do
+  TAGGED=$(date -d "$(docker image inspect -f '{{json .Metadata.LastTagTime}}' "$img" | tr -d '"')" +%s 2>/dev/null || echo "$CUTOFF")
+  if [ "$TAGGED" -lt "$CUTOFF" ]; then docker rmi "$img" >/dev/null 2>&1 || true; fi
+done
+"#;
+
+#[derive(Debug, Default, PartialEq)]
+struct PushPlan {
+    /// Blobs of new-image layers the target already has, dropped from the transfer
+    present: Vec<String>,
+    /// Target image to read `basis` layers out of
+    basis_image: Option<String>,
+    /// Layer blobs held by both the builder's base image and `basis_image`, in base order
+    basis: Vec<String>,
+}
+
+const IMAGE_INFO: &str = r#"docker info -f 'STORE {{.DriverStatus}}'"#;
+
+fn plan_push(builder_info: &str, target_info: &str) -> PushPlan {
+    // `docker save` only names blobs by layer diff ID, and `docker load` only tolerates blobs
+    // missing for layers it already has, under the classic (non-containerd) image store.
+    if [builder_info, target_info].iter().any(|i| i.contains("containerd.snapshotter")) {
+        return PushPlan::default();
+    }
+    let layers = |prefix: &str| -> Vec<&str> {
+        builder_info
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .map(|l| l.split_whitespace().collect())
+            .unwrap_or_default()
+    };
+    let (new, base) = (layers("NEW "), layers("BASE "));
+    let images: Vec<(&str, Vec<&str>)> = target_info
+        .lines()
+        .filter_map(|l| l.strip_prefix("IMG "))
+        .filter_map(|l| l.split_once(' '))
+        .map(|(id, ls)| (id, ls.split_whitespace().collect()))
+        .collect();
+
+    // Layers are only reusable as part of an identical chain from the bottom up.
+    let n_present = images
+        .iter()
+        .map(|(_, ls)| new.iter().zip(ls).take_while(|(a, b)| a == b).count())
+        .max()
+        .unwrap_or(0);
+    let (present, missing) = new.split_at(n_present);
+    let blob = |l: &&str| l.trim_start_matches("sha256:").to_string();
+
+    let (basis_image, basis) = images
+        .iter()
+        .map(|(id, ls)| {
+            let shared: Vec<&str> =
+                base.iter().copied().filter(|l| ls.contains(l) && !present.contains(l)).collect();
+            (*id, shared)
+        })
+        .max_by_key(|(_, shared)| shared.len())
+        .filter(|(_, shared)| !shared.is_empty())
+        .map(|(id, shared)| (Some(id.to_string()), shared.iter().map(blob).collect()))
+        .unwrap_or_default();
+
+    PushPlan {
+        present: present.iter().filter(|l| !missing.contains(l)).map(blob).collect(),
+        basis_image,
+        basis,
+    }
+}
+
+/// Writes the concatenated `basis` layer tars of `image` to `$W/basis`.
+fn basis_clause(image: &str, basis: &[String]) -> String {
+    let paths: Vec<String> = basis.iter().map(|b| format!("blobs/sha256/{b}")).collect();
+    format!(
+        r#"docker save {image} | tar -x -C "$W" {paths}
+(cd "$W/blobs/sha256" && cat {blobs}) > "$W/basis"
+rm -rf "$W/blobs"
+"#,
+        image = shq(image),
+        paths = paths.join(" "),
+        blobs = basis.join(" "),
+    )
+}
+
+/// Ships `tag` from the builder to the target as a zstd stream of only the layers the target
+/// lacks, encoded as a patch against layers of the previously deployed image when both ends
+/// still hold them.
+fn push_image(
+    builder: &Runner,
+    target_runner: &Runner,
+    target: &SshHost,
+    tag: &str,
+    base: &str,
+) -> Result<()> {
+    let builder_info = builder.output(&format!(
+        r#"{IMAGE_INFO}
+docker image inspect -f 'NEW {{{{join .RootFS.Layers " "}}}}' {tag}
+docker image inspect -f 'BASE {{{{join .RootFS.Layers " "}}}}' {base} 2>/dev/null || true"#,
+        tag = shq(tag),
+        base = shq(base),
+    ))?;
+    let target_info = target_runner.output(&format!(
+        r#"{IMAGE_INFO}
+docker images -q | sort -u | xargs -r docker image inspect -f 'IMG {{{{.Id}}}} {{{{join .RootFS.Layers " "}}}}' 2>/dev/null || true"#,
+    ))?;
+    let plan = plan_push(&builder_info, &target_info);
+
+    const PRELUDE: &str = "set -e -o pipefail
+W=$(mktemp -d /var/tmp/phost-push.XXXXXX)
+trap 'rm -rf \"$W\"' EXIT
+";
+    let (patch_from, send_basis, recv_basis) = match &plan.basis_image {
+        Some(image) => (
+            " --patch-from=\"$W/basis\"",
+            basis_clause(base, &plan.basis),
+            basis_clause(image, &plan.basis),
+        ),
+        None => ("", String::new(), String::new()),
+    };
+    let recv = format!(
+        "{PRELUDE}{recv_basis}zstd -d -q --long=31{patch_from} | docker load
+"
+    );
+    let drop_present = if plan.present.is_empty() {
+        String::new()
+    } else {
+        format!("(cd \"$W/new/blobs/sha256\" && rm -f {})\n", plan.present.join(" "))
+    };
+    let port_flag = target.port.map(|p| format!(" -p {p}")).unwrap_or_default();
+    let send = format!(
+        r#"{PRELUDE}mkdir "$W/new"
+docker save {tag} | tar -x -C "$W/new"
+{drop_present}{send_basis}tar -c -C "$W/new" . > "$W/new.tar"
+zstd -q -T0 -9 --long=31{patch_from} "$W/new.tar" -o "$W/patch.zst"
+echo "sending $(du -h "$W/patch.zst" | cut -f1) for $(du -h "$W/new.tar" | cut -f1) of new layers ({mode})"
+ssh {SSH_MUX_OPTS}{port_flag} {dest} {recv} < "$W/patch.zst"
+"#,
+        tag = shq(tag),
+        mode = if plan.basis_image.is_some() { "patched against previous deploy" } else { "no basis" },
+        dest = shq(&target.user_host),
+        recv = shq(&format!("bash -c {}", shq(&recv))),
+    );
+    builder.run(&format!("bash -c {}", shq(&send)))
 }
 
 pub fn deploy(conf: &Conf, push: bool, allow_dirty: bool) -> Result<()> {
@@ -496,10 +640,16 @@ pub fn deploy(conf: &Conf, push: bool, allow_dirty: bool) -> Result<()> {
         &target,
     ))?;
 
-    println!("\n[push] {tag} -> {target_str}");
-    build_runner.run(&format!("docker pussh {} {}", shq(&tag), shq(&target.pussh_dest())))?;
-
     let swap_runner = Runner::Remote { host: SshHost::parse(target_str)?, forward_agent: false };
+    let base = format!("{repo}:{BASE_TAG}");
+    let drop_tag = format!("docker rmi {} >/dev/null 2>&1", shq(&tag));
+    println!("\n[push] {tag} -> {target_str}");
+    let pushed = push_image(&build_runner, &swap_runner, &target, &tag, &base);
+    if pushed.is_err() {
+        let _ = build_runner.run(&drop_tag);
+    }
+    pushed?;
+
     if let Some(env_file) = &pc.deploy.run.env_file {
         let local_path = root.join(env_file);
         swap_runner.run("mkdir -p \"$HOME\"/.phost/env")?;
@@ -515,14 +665,21 @@ pub fn deploy(conf: &Conf, push: bool, allow_dirty: bool) -> Result<()> {
     }
 
     println!("\n[swap] {name} on {target_str}");
-    swap_runner.run(&swap_script(
+    let swapped = swap_runner.run(&swap_script(
         name,
         &repo,
         &tag,
         &run_args(&pc, name, &tag),
         pc.deploy.health.as_ref(),
         true,
-    ))?;
+    ));
+    let retain = if swapped.is_ok() {
+        format!("docker tag {} {}\n{BASE_GC}", shq(&tag), shq(&base))
+    } else {
+        String::new()
+    };
+    let _ = build_runner.run(&format!("{retain}{drop_tag}"));
+    swapped?;
 
     println!("\nDeployed {name} ({tag}) to {target_str}");
     Ok(())
@@ -604,4 +761,21 @@ pub fn logs(conf: &Conf, follow: bool, tail: u32) -> Result<()> {
         if follow { " -f" } else { "" },
         shq(&pc.app.name)
     ))
+}
+
+#[test]
+fn push_plan() {
+    let builder = "STORE [[Backing Filesystem extfs]]\nNEW sha256:os sha256:node sha256:deps2 sha256:app2\nBASE sha256:os sha256:node sha256:deps1 sha256:app1";
+    let target = "STORE [[Backing Filesystem extfs]]\nIMG sha256:other sha256:os sha256:x\nIMG sha256:prev sha256:os sha256:node sha256:deps1 sha256:app1\nIMG sha256:stale sha256:os sha256:node sha256:app1";
+    assert_eq!(
+        plan_push(builder, target),
+        PushPlan {
+            present: vec!["os".into(), "node".into()],
+            basis_image: Some("sha256:prev".into()),
+            basis: vec!["deps1".into(), "app1".into()],
+        }
+    );
+    assert_eq!(plan_push(builder, "STORE [[Backing Filesystem extfs]]"), PushPlan::default());
+    let containerd = target.replace("Backing Filesystem extfs", "driver-type io.containerd.snapshotter.v1");
+    assert_eq!(plan_push(builder, &containerd), PushPlan::default());
 }
